@@ -40,6 +40,9 @@ public class WeftCompiler {
     /// When false (default), users must explicitly #include "core.weft" or individual modules
     public var includeStdlib: Bool = false
 
+    /// Whether to print compilation timing to stdout
+    public var verbose: Bool = true
+
     /// Additional search paths for #include directives
     public var includePaths: [String] = []
 
@@ -111,13 +114,15 @@ public class WeftCompiler {
 
             let t5 = CFAbsoluteTimeGetCurrent()
 
-            print("=== WeftCompiler Timing ===")
-            print("  preprocess: \(String(format: "%.1f", (t1 - t0) * 1000))ms")
-            print("  tokenize:   \(String(format: "%.1f", (t2 - t1) * 1000))ms")
-            print("  parse:      \(String(format: "%.1f", (t3 - t2) * 1000))ms")
-            print("  desugar:    \(String(format: "%.1f", (t4 - t3) * 1000))ms")
-            print("  lower:      \(String(format: "%.1f", (t5 - t4) * 1000))ms")
-            print("  TOTAL:      \(String(format: "%.1f", (t5 - t0) * 1000))ms")
+            if verbose {
+                print("=== WeftCompiler Timing ===")
+                print("  preprocess: \(String(format: "%.1f", (t1 - t0) * 1000))ms")
+                print("  tokenize:   \(String(format: "%.1f", (t2 - t1) * 1000))ms")
+                print("  parse:      \(String(format: "%.1f", (t3 - t2) * 1000))ms")
+                print("  desugar:    \(String(format: "%.1f", (t4 - t3) * 1000))ms")
+                print("  lower:      \(String(format: "%.1f", (t5 - t4) * 1000))ms")
+                print("  TOTAL:      \(String(format: "%.1f", (t5 - t0) * 1000))ms")
+            }
 
             return ir
 

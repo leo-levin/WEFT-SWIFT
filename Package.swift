@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .executable(name: "WEFT", targets: ["WEFTApp"]),
+        .executable(name: "weft-export", targets: ["WEFTExport"]),
         .library(name: "WEFTLib", targets: ["WEFTLib"])
     ],
     targets: [
@@ -26,6 +27,11 @@ let package = Package(
             resources: [
                 .copy("Resources")
             ]
+        ),
+        .executableTarget(
+            name: "WEFTExport",
+            dependencies: ["WEFTLib"],
+            path: "Sources/WEFTExport"
         ),
         .testTarget(
             name: "WEFTTests",

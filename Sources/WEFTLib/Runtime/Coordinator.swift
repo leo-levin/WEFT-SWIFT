@@ -253,6 +253,70 @@ public class Coordinator: CameraCaptureDelegate {
         try load(program: program)
     }
 
+    // MARK: - Buffer-Mode Cross-Domain Detection
+
+    /// Info about a buffer-mode cross-domain output
+    private struct BufferModeInfo {
+        let strandCount: Int
+        let resourceId: Int?  // sample() resource ID if found
+    }
+
+    /// Scan a visual swatch for .remap nodes whose base is a cross-domain .index.
+    /// Returns info needed to create shared buffers for each such bundle.
+    private func detectBufferModeOutputs(swatch: Swatch, program: IRProgram) -> [String: BufferModeInfo] {
+        var results: [String: BufferModeInfo] = [:]
+
+        func scanExpr(_ expr: IRExpr) {
+            switch expr {
+            case .remap(let base, _):
+                if case .index(let bundle, _) = base,
+                   !swatch.bundles.contains(bundle),
+                   results[bundle] == nil,
+                   let bundleDef = program.bundles[bundle] {
+                    let rid = findSampleResourceId(for: bundle, program: program)
+                    results[bundle] = BufferModeInfo(
+                        strandCount: bundleDef.strands.count,
+                        resourceId: rid
+                    )
+                }
+                expr.forEachChild { scanExpr($0) }
+            default:
+                expr.forEachChild { scanExpr($0) }
+            }
+        }
+
+        for bundleName in swatch.bundles {
+            guard let bundle = program.bundles[bundleName] else { continue }
+            for strand in bundle.strands {
+                scanExpr(strand.expr)
+            }
+        }
+
+        return results
+    }
+
+    /// Find the sample() resource ID referenced by a bundle's expressions.
+    private func findSampleResourceId(for bundleName: String, program: IRProgram) -> Int? {
+        guard let bundle = program.bundles[bundleName] else { return nil }
+
+        var resourceId: Int?
+        func find(_ expr: IRExpr) {
+            if case .builtin(let name, let args) = expr,
+               name == "sample", args.count >= 1,
+               case .num(let rid) = args[0] {
+                resourceId = Int(rid)
+                return
+            }
+            expr.forEachChild { find($0) }
+        }
+
+        for strand in bundle.strands {
+            find(strand.expr)
+            if resourceId != nil { break }
+        }
+        return resourceId
+    }
+
     /// Compile all swatches
     private func compile() throws {
         guard let program = program,
@@ -261,6 +325,27 @@ public class Coordinator: CameraCaptureDelegate {
         compiledUnits = [:]
         needsCamera = false
         needsMicrophone = false
+
+        // Load audio samples eagerly (before swatch loop) so they're available
+        // for shared buffer creation regardless of swatch processing order.
+        if !program.resources.isEmpty {
+            if sampleManager == nil {
+                sampleManager = SampleManager()
+            }
+            if let smpMgr = sampleManager {
+                do {
+                    let loaded = try smpMgr.loadSamples(
+                        resources: program.resources,
+                        sourceFileURL: sourceFileURL
+                    )
+                    if !loaded.isEmpty {
+                        print("Coordinator: Pre-loaded \(loaded.count) audio samples")
+                    }
+                } catch {
+                    print("Coordinator: Warning - sample pre-loading failed: \(error)")
+                }
+            }
+        }
 
         for swatch in swatches {
             if swatch.backend == MetalBackend.identifier {
@@ -328,13 +413,49 @@ public class Coordinator: CameraCaptureDelegate {
                     }
                 }
 
+                // Detect buffer-mode cross-domain connections (remap on cross-domain .index)
+                let bufferModeOutputs = detectBufferModeOutputs(swatch: swatch, program: program)
+                var sharedBufferInputs: [String: SharedBufferInfo] = [:]
+
+                if !bufferModeOutputs.isEmpty, let device = metalBackend?.device {
+                    var bufferIndex = 20
+                    var sharedBuffers: [String: SharedBuffer] = [:]
+
+                    for (bundleName, info) in bufferModeOutputs.sorted(by: { $0.key < $1.key }) {
+                        // Try to use the AudioSampleBuffer directly (zero-cost passthrough)
+                        if let rid = info.resourceId,
+                           let audioSample = sampleManager?.getSample(at: rid),
+                           let buf = SharedBuffer.fromAudioSampleBuffer(
+                               device: device, name: bundleName, audioSample: audioSample
+                           ) {
+                            sharedBuffers[bundleName] = buf
+                            sharedBufferInputs[bundleName] = SharedBufferInfo(
+                                bufferIndex: bufferIndex,
+                                sampleCount: audioSample.frameCount,
+                                strandCount: audioSample.channels,
+                                sampleRate: audioSample.sampleRate
+                            )
+                            bufferIndex += 1
+                            print("Coordinator: Shared buffer '\(bundleName)' from sample data (\(audioSample.frameCount) frames)")
+                        }
+
+                        // Remove from scalar cross-domain inputs (buffer-mode replaces scalar mode)
+                        crossDomainInputs.removeValue(forKey: bundleName)
+                    }
+
+                    if !sharedBuffers.isEmpty {
+                        metalBackend?.setSharedBuffers(sharedBuffers)
+                    }
+                }
+
                 // Pass cache descriptors, cross-domain inputs, and scoped bundles to codegen via backend
                 let unit = try metalBackend!.compile(
                     swatch: swatch,
                     ir: program,
                     cacheDescriptors: cacheManager.getDescriptors(),
                     crossDomainInputs: crossDomainInputs,
-                    scopedBundles: swatch.isSink ? orderedLayoutBundles() : []
+                    scopedBundles: swatch.isSink ? orderedLayoutBundles() : [],
+                    sharedBufferInputs: sharedBufferInputs
                 )
                 compiledUnits[swatch.id] = unit
 

@@ -64,6 +64,30 @@ public class Partitioner {
             }
         }
 
+        // Remap domain override: if a bundle's expression contains a remap that
+        // introduces coordinates from a different domain (e.g. me.x in an audio bundle),
+        // move it to that domain. The audio dependency becomes cross-domain.
+        let visualCoords: Set<String> = ["x", "y", "w", "h"]
+        for (bundleName, bundle) in program.bundles {
+            // Only check bundles currently assigned to non-visual backends
+            guard bundlesByBackend[MetalBackend.identifier]?.contains(bundleName) != true else { continue }
+            // Skip output sinks
+            guard registry.allOutputBindings[bundleName] == nil else { continue }
+
+            let usesVisualCoord = bundle.strands.contains { strand in
+                exprUsesVisualRemapCoord(strand.expr, coords: visualCoords)
+            }
+
+            if usesVisualCoord {
+                // Move from current backend to visual
+                for (backendId, _) in bundlesByBackend {
+                    bundlesByBackend[backendId]?.remove(bundleName)
+                }
+                pureBundles.remove(bundleName)
+                bundlesByBackend[MetalBackend.identifier, default: []].insert(bundleName)
+            }
+        }
+
         // Create a swatch for each backend that has bundles or a sink
         for (backendId, _) in registry.allBackendTypes {
             let outputBundles = outputBundleNames(for: backendId)
@@ -115,6 +139,45 @@ public class Partitioner {
         computeCrossDomainBuffers(&swatchGraph)
 
         return swatchGraph
+    }
+
+    /// Check if an expression tree contains a .remap whose substitutions use visual coordinates
+    private func exprUsesVisualRemapCoord(_ expr: IRExpr, coords: Set<String>) -> Bool {
+        if case .remap(_, let subs) = expr {
+            for (_, subExpr) in subs {
+                if remapExprUsesCoords(subExpr, coords: coords) {
+                    return true
+                }
+            }
+        }
+        var found = false
+        expr.forEachChild { child in
+            if exprUsesVisualRemapCoord(child, coords: coords) {
+                found = true
+            }
+        }
+        return found
+    }
+
+    /// Check if an expression (remap substitution value) uses any of the given coordinate names
+    private func remapExprUsesCoords(_ expr: IRExpr, coords: Set<String>) -> Bool {
+        switch expr {
+        case .index(let bundle, let indexExpr):
+            if bundle == "me", case .param(let field) = indexExpr {
+                return coords.contains(field)
+            }
+            return false
+        case .param(let name):
+            return coords.contains(name)
+        default:
+            var found = false
+            expr.forEachChild { child in
+                if remapExprUsesCoords(child, coords: coords) {
+                    found = true
+                }
+            }
+            return found
+        }
     }
 
     /// Compute input/output buffers for cross-domain access

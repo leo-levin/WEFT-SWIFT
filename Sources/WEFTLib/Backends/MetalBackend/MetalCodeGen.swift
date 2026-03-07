@@ -50,6 +50,9 @@ public class MetalCodeGen {
     private var intermediateTextures: [(id: String, baseExpr: IRExpr)] = []
     private var currentlyGeneratingIntermediateIndex: Int? = nil
 
+    /// Shared buffer inputs for buffer-mode cross-domain reads
+    private let sharedBufferInputs: [String: SharedBufferInfo]
+
     /// Tracks bundles currently being inlined to detect circular references
     private var inliningBundles: Set<String> = []
 
@@ -68,11 +71,12 @@ public class MetalCodeGen {
     /// Number of intermediate textures needed (exposed for MetalBackend)
     public var intermediateTextureCount: Int { intermediateTextures.count }
 
-    public init(program: IRProgram, swatch: Swatch, cacheDescriptors: [CacheNodeDescriptor] = [], crossDomainInputs: [String: [String]] = [:], scopedBundles: [String] = []) {
+    public init(program: IRProgram, swatch: Swatch, cacheDescriptors: [CacheNodeDescriptor] = [], crossDomainInputs: [String: [String]] = [:], scopedBundles: [String] = [], sharedBufferInputs: [String: SharedBufferInfo] = [:]) {
         self.program = program
         self.swatch = swatch
         self.crossDomainInputs = crossDomainInputs
         self.scopedBundles = scopedBundles
+        self.sharedBufferInputs = sharedBufferInputs
         // Filter to only visual domain caches
         self.cacheDescriptors = cacheDescriptors.filter { $0.domain == .visual }
 
@@ -635,6 +639,12 @@ public class MetalCodeGen {
             extraParams += "\n    device float* keyStates [[buffer(1)]],"
         }
 
+        // Add shared buffer parameters for buffer-mode cross-domain reads
+        for (bundleName, info) in sharedBufferInputs.sorted(by: { $0.key < $1.key }) {
+            let safeName = sanitizeName(bundleName)
+            extraParams += "\n    device float* xdBuf_\(safeName) [[buffer(\(info.bufferIndex))]],"
+        }
+
         // Add cross-domain data buffer parameter
         if crossDomainSlotCount > 0 {
             extraParams += "\n    device float* crossDomainData [[buffer(30)]],"
@@ -679,6 +689,18 @@ public class MetalCodeGen {
 
                 """
             }
+        }
+
+        // Generate shared buffer constants for buffer-mode cross-domain reads
+        var sharedBufHelpers = ""
+        for (bundleName, info) in sharedBufferInputs.sorted(by: { $0.key < $1.key }) {
+            let safeName = sanitizeName(bundleName)
+            sharedBufHelpers += """
+                int xd_\(safeName)_len = \(info.sampleCount);
+                int xd_\(safeName)_stride = \(info.strandCount);
+                float xd_\(safeName)_rate = \(formatNumber(info.sampleRate));
+
+            """
         }
 
         // Generate scope preamble: pre-compute scoped bundle values and write to scope textures
@@ -739,7 +761,7 @@ public class MetalCodeGen {
             float t = uniforms.time;
             float w = uniforms.width;
             float h = uniforms.height;
-            \(textHelpers)\(cacheHelpers)\(scopePreamble)
+            \(textHelpers)\(sharedBufHelpers)\(cacheHelpers)\(scopePreamble)
             float r = \(colorExprs[0]);
             float g = \(colorExprs[1]);
             float b = \(colorExprs.count > 2 ? colorExprs[2] : "0.0");
@@ -850,7 +872,21 @@ public class MetalCodeGen {
             if let targetBundle = program.bundles[bundle] {
                 // Check if the referenced bundle is in this swatch — if not, it's cross-domain
                 if !swatch.bundles.contains(bundle) {
-                    // Try cross-domain buffer read
+                    // Try shared buffer read (buffer-mode cross-domain, no remap — use current time)
+                    if sharedBufferInputs[bundle] != nil {
+                        let strandIdx: Int
+                        if case .num(let idx) = indexExpr {
+                            strandIdx = Int(idx)
+                        } else if case .param(let field) = indexExpr,
+                                  let s = targetBundle.strands.first(where: { $0.name == field }) {
+                            strandIdx = s.index
+                        } else {
+                            strandIdx = 0
+                        }
+                        let safeName = sanitizeName(bundle)
+                        return "xdBuf_\(safeName)[clamp(int(t * xd_\(safeName)_rate), 0, xd_\(safeName)_len - 1) * xd_\(safeName)_stride + \(strandIdx)]"
+                    }
+                    // Try scalar cross-domain buffer read
                     if case .param(let field) = indexExpr,
                        let slot = crossDomainSlotMap["\(bundle).\(field)"] {
                         return "crossDomainData[\(slot)]"
@@ -955,6 +991,44 @@ public class MetalCodeGen {
             return try generateExpression(inlined)
 
         case .remap(let base, let substitutions):
+            // Check if base is a buffer-mode cross-domain reference
+            if case .index(let bundle, let indexExpr) = base,
+               !swatch.bundles.contains(bundle),
+               sharedBufferInputs[bundle] != nil {
+                // Determine strand index
+                let strandIdx: Int
+                if case .num(let idx) = indexExpr {
+                    strandIdx = Int(idx)
+                } else if case .param(let field) = indexExpr,
+                          let b = program.bundles[bundle],
+                          let s = b.strands.first(where: { $0.name == field }) {
+                    strandIdx = s.index
+                } else {
+                    strandIdx = 0
+                }
+
+                // Find the remap coordinate expression.
+                // The remap key can be me.i (sample index) or me.t (time).
+                // Either way, the visual expression maps to a buffer index.
+                let safeName = sanitizeName(bundle)
+                let coordExpr: String
+                if let iSub = substitutions["me.i"] {
+                    // me.i remapped — expression maps directly to sample index
+                    // Scale by sampleCount (expression likely [0,1])
+                    let subExpr = try generateExpression(iSub)
+                    coordExpr = "clamp(int(\(subExpr) * float(xd_\(safeName)_len)), 0, xd_\(safeName)_len - 1)"
+                } else if let tSub = substitutions["me.t"] {
+                    // me.t remapped — expression is in seconds, convert to sample index
+                    let subExpr = try generateExpression(tSub)
+                    coordExpr = "clamp(int(\(subExpr) * xd_\(safeName)_rate), 0, xd_\(safeName)_len - 1)"
+                } else {
+                    // No matching remap key — use current time
+                    coordExpr = "clamp(int(t * xd_\(safeName)_rate), 0, xd_\(safeName)_len - 1)"
+                }
+
+                return "xdBuf_\(safeName)[\(coordExpr) * xd_\(safeName)_stride + \(strandIdx)]"
+            }
+
             let directExpr = IRTransformations.getDirectExpression(base, program: program)
 
             // Check if this remap base has an intermediate texture (heavy expression).

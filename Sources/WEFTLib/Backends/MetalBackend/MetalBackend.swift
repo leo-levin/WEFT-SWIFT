@@ -28,7 +28,10 @@ public class MetalCompiledUnit: CompiledUnit {
     /// Bundle names corresponding to each scope texture
     public let scopedBundleNames: [String]
 
-    public init(swatchId: UUID, pipelineState: MTLComputePipelineState, shaderSource: String, usedInputs: Set<String> = [], usedTextureIds: Set<Int> = [], usedTextIds: Set<Int> = [], crossDomainSlotCount: Int = 0, crossDomainSlotMap: [String: Int] = [:], intermediatePipelines: [MTLComputePipelineState] = [], intermediateCount: Int = 0, scopeTextureCount: Int = 0, scopedBundleNames: [String] = []) {
+    /// Shared buffer infos for buffer-mode cross-domain reads
+    public let sharedBufferInfos: [String: SharedBufferInfo]
+
+    public init(swatchId: UUID, pipelineState: MTLComputePipelineState, shaderSource: String, usedInputs: Set<String> = [], usedTextureIds: Set<Int> = [], usedTextIds: Set<Int> = [], crossDomainSlotCount: Int = 0, crossDomainSlotMap: [String: Int] = [:], intermediatePipelines: [MTLComputePipelineState] = [], intermediateCount: Int = 0, scopeTextureCount: Int = 0, scopedBundleNames: [String] = [], sharedBufferInfos: [String: SharedBufferInfo] = [:]) {
         self.swatchId = swatchId
         self.pipelineState = pipelineState
         self.shaderSource = shaderSource
@@ -41,6 +44,7 @@ public class MetalCompiledUnit: CompiledUnit {
         self.intermediateCount = intermediateCount
         self.scopeTextureCount = scopeTextureCount
         self.scopedBundleNames = scopedBundleNames
+        self.sharedBufferInfos = sharedBufferInfos
     }
 }
 
@@ -181,6 +185,9 @@ public class MetalBackend: Backend {
     /// Cross-domain data to copy into the Metal buffer before each render
     public var crossDomainData: [Float] = []
 
+    /// Shared buffers for buffer-mode cross-domain reads (audio -> visual)
+    private var sharedBuffers: [String: SharedBuffer] = [:]
+
     /// Intermediate textures for heavy remap expressions (r32Float)
     private var intermediateTextures: [MTLTexture] = []
 
@@ -265,10 +272,10 @@ public class MetalBackend: Backend {
     }
 
     /// Compile swatch to Metal pipeline with cache descriptors, cross-domain inputs, and scope bundles
-    public func compile(swatch: Swatch, ir: IRProgram, cacheDescriptors: [CacheNodeDescriptor], crossDomainInputs: [String: [String]] = [:], scopedBundles: [String] = []) throws -> CompiledUnit {
+    public func compile(swatch: Swatch, ir: IRProgram, cacheDescriptors: [CacheNodeDescriptor], crossDomainInputs: [String: [String]] = [:], scopedBundles: [String] = [], sharedBufferInputs: [String: SharedBufferInfo] = [:]) throws -> CompiledUnit {
         let tCompile = CFAbsoluteTimeGetCurrent()
 
-        let codegen = MetalCodeGen(program: ir, swatch: swatch, cacheDescriptors: cacheDescriptors, crossDomainInputs: crossDomainInputs, scopedBundles: scopedBundles)
+        let codegen = MetalCodeGen(program: ir, swatch: swatch, cacheDescriptors: cacheDescriptors, crossDomainInputs: crossDomainInputs, scopedBundles: scopedBundles, sharedBufferInputs: sharedBufferInputs)
         let shaderSource = try codegen.generate()
         var usedInputs = codegen.usedInputs()
         let usedTextureIds = codegen.usedTextureIds()
@@ -363,7 +370,8 @@ public class MetalBackend: Backend {
             intermediatePipelines: intermediatePipelines,
             intermediateCount: codegen.intermediateTextureCount,
             scopeTextureCount: codegen.scopeTextureCount,
-            scopedBundleNames: codegen.scopedBundleNames
+            scopedBundleNames: codegen.scopedBundleNames,
+            sharedBufferInfos: sharedBufferInputs
         )
     }
 
@@ -661,6 +669,20 @@ public class MetalBackend: Backend {
                 encoder.setBuffer(buf, offset: 0, index: 30)
             }
         }
+
+        // Bind shared buffers for buffer-mode cross-domain reads
+        for (bundleName, buf) in sharedBuffers {
+            if let info = metalUnit.sharedBufferInfos[bundleName] {
+                encoder.setBuffer(buf.mtlBuffer, offset: 0, index: info.bufferIndex)
+            }
+        }
+    }
+
+    // MARK: - Shared Buffer Management
+
+    /// Set shared buffers for buffer-mode cross-domain reads
+    public func setSharedBuffers(_ buffers: [String: SharedBuffer]) {
+        self.sharedBuffers = buffers
     }
 
     // MARK: - Intermediate Texture Management
