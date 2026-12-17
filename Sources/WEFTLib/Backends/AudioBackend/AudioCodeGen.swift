@@ -280,10 +280,12 @@ public class AudioCodeGen {
             return try buildEvaluator(for: inlined)
 
         case .remap(let base, let substitutions):
-            // Remap applies substitutions to the DIRECT expression of the base bundle,
-            // without recursively inlining its dependencies.
-            let directExpr = IRTransformations.getDirectExpression(base, program: program)
-            let remapped = IRTransformations.applyRemap(to: directExpr, substitutions: substitutions)
+            // Re-evaluate the base, through the dependencies this swatch computes,
+            // at the remapped coordinates.
+            let expanded = IRTransformations.expandForRemap(base, program: program) {
+                swatch.bundles.contains($0)
+            }
+            let remapped = IRTransformations.applyRemap(to: expanded, substitutions: substitutions)
             return try buildEvaluator(for: remapped)
 
         case .cacheRead(let cacheId, let tapIndex):

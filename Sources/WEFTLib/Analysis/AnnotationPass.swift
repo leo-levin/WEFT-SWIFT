@@ -131,28 +131,52 @@ public class AnnotationPass {
             return annotateExpr(call, bundleName: bundleName)
 
         case .remap(let base, let substitutions):
+            // Substitutions are simultaneous: each replacement is evaluated against the
+            // original coordinates. So the result is the base's untouched dimensions plus
+            // the domains of the replacements the base actually uses. Applying them one
+            // at a time would let `x -> y` and `y -> x` interfere, and would depend on
+            // dictionary order.
             let (baseDom, baseHw, baseState) = annotateExpr(base, bundleName: bundleName)
-            var resultDom = baseDom
+            let baseDimNames = Set(baseDom.map(\.name))
+
+            var keptDom = baseDom
+            var replacementDoms: [[IRDimension]] = []
             var resultHw = baseHw
             var resultState = baseState
 
             for (key, replacement) in substitutions {
-                // Remove the remapped dimension
-                let dimName = key.hasPrefix("me.") ? String(key.dropFirst(3)) : key
-                resultDom = resultDom.filter { $0.name != dimName }
+                let isUsed: Bool
+                if let dimName = coordinateName(ofRemapKey: key) {
+                    keptDom.removeAll { $0.name == dimName }
+                    isUsed = baseDimNames.contains(dimName)
+                } else {
+                    // Not a coordinate (e.g. a "$tag.0" substitution): its use can't be
+                    // read off the base's domain, so include it conservatively.
+                    isUsed = true
+                }
+                guard isUsed else { continue }
 
-                // Add replacement's domain
                 let (replDom, replHw, replState) = annotateExpr(replacement, bundleName: bundleName)
-                resultDom = mergeDomains([resultDom, replDom])
-                resultHw = resultHw.union(replHw)
+                replacementDoms.append(replDom)
+                resultHw.formUnion(replHw)
                 resultState = resultState || replState
             }
-            return (resultDom, resultHw, resultState)
+            return (mergeDomains([keptDom] + replacementDoms), resultHw, resultState)
 
         case .cacheRead:
             // Reading from cache is stateful, domain depends on context
             return ([], [], true)
         }
+    }
+
+    /// The coordinate a remap key substitutes: "me.x" -> "x". Returns nil for keys
+    /// that don't name a coordinate, such as bundle strands ("img.0", "$tag.0") or
+    /// numeric coordinate indices ("me.6"), which callers treat conservatively.
+    private func coordinateName(ofRemapKey key: String) -> String? {
+        guard key.hasPrefix("me.") else { return nil }
+        let name = String(key.dropFirst(3))
+        guard let first = name.first, !first.isNumber else { return nil }
+        return name
     }
 
     /// Annotate a bundle reference

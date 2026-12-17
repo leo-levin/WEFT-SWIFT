@@ -517,8 +517,10 @@ final class BackendParityTests: XCTestCase {
             "noise",
             // State & Control
             "cache", "select",
-            // Visual-owned hardware
-            "camera", "texture", "microphone"
+            // Visual-owned hardware and resources
+            "camera", "texture", "microphone", "text",
+            // load() is lowered to texture() before codegen
+            "load"
         ]
 
         let visualMissing = SharedBuiltins.validateBackend(
@@ -540,8 +542,8 @@ final class BackendParityTests: XCTestCase {
             "noise",
             // State & Control
             "cache", "select",
-            // Audio-owned hardware
-            "microphone",
+            // Audio-owned hardware and resources
+            "microphone", "sample",
             // Returns 0 for visual builtins (graceful fallback)
             "camera", "texture"
         ]

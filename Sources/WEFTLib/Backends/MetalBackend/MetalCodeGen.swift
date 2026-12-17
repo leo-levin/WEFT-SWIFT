@@ -1063,8 +1063,12 @@ public class MetalCodeGen {
                 return "intermediateTex\(intermediateIndex).sample(textureSampler, float2(\(uExpr), \(vExpr))).r"
             }
 
-            // Lightweight expression: inline as before
-            let remapped = IRTransformations.applyRemap(to: directExpr, substitutions: substitutions)
+            // Lightweight expression: re-evaluate the base, through the dependencies
+            // this swatch computes, at the remapped coordinates.
+            let expanded = IRTransformations.expandForRemap(base, program: program) {
+                swatch.bundles.contains($0)
+            }
+            let remapped = IRTransformations.applyRemap(to: expanded, substitutions: substitutions)
             return try generateExpression(remapped)
 
         case .cacheRead(let cacheId, let tapIndex):

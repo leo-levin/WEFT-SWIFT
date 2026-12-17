@@ -153,6 +153,17 @@ class WeftTokenizer {
             return makeToken(type: .tagSigil, text: "$", startOffset: startOffset)
         }
 
+        // Coordinate: @x is me.x, so it takes the color of the .x in me.x
+        if char == "@" {
+            var text = "@"
+            advance()
+            while let next = currentChar, next.isLetter || next.isNumber || next == "_" {
+                text.append(next)
+                advance()
+            }
+            return makeToken(type: .strandAccessor, text: text, startOffset: startOffset)
+        }
+
         if char.isLetter || char == "_" {
             return scanIdentifierOrKeyword(startOffset: startOffset)
         }
@@ -440,6 +451,14 @@ class WeftTokenProcessor {
         return nil
     }
 
+    /// `name[@x = ...]` is a pull, not a strand declaration like `name[r, g, b]`:
+    /// its first token is a coordinate, which a declaration never contains.
+    private func isPullBracket(_ tokens: [Token], at index: Int) -> Bool {
+        var j = index + 1
+        while j < tokens.count && tokens[j].type == .whitespace { j += 1 }
+        return j < tokens.count && tokens[j].text.hasPrefix("@")
+    }
+
     private func processStrandsAndAccessors(_ tokens: [Token]) -> [Token] {
         var result: [Token] = []
         var i = 0
@@ -458,8 +477,9 @@ class WeftTokenProcessor {
                     i += 1
                 }
 
-                // Check for [ (strand declaration)
-                if i < tokens.count && tokens[i].type == .strandDeclBracket && tokens[i].text == "[" {
+                // Check for [ (strand declaration), but not a pull like img[@x = ...]
+                if i < tokens.count && tokens[i].type == .strandDeclBracket && tokens[i].text == "["
+                    && !isPullBracket(tokens, at: i) {
                     result.append(tokens[i]) // [
                     i += 1
 

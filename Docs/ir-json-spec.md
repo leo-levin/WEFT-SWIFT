@@ -150,8 +150,23 @@ position.
 
 Coordinate remapping. Evaluates `base` with certain coordinate fields
 replaced. Substitution keys are prefixed with "me." (e.g. "me.x",
-"me.t"). For annotation purposes: the remapped dimension is removed
-from the base domain, and the substitution expression's domain is added.
+"me.t"). Source forms `img[@x = e]` and `img(me.x ~ e)` both lower to it.
+
+- **Simultaneous.** Every substitution expression is evaluated at the
+  original coordinates, so `{"me.x": y, "me.y": x}` is a transpose.
+- **Whole signal.** The base is re-evaluated through the bundles it
+  depends on, not just its own expression. A backend inlines only the
+  bundles it computes itself; a stateful strand (a `cache` or
+  `cacheRead`) or a bundle in another swatch is read at the current
+  coordinates instead.
+- **Nested remaps compose.** A remap of a remap is one remap: each inner
+  substitution evaluated at the outer coordinates, plus any outer
+  substitution the inner one does not bind.
+
+For annotation purposes: the domain is the base's dimensions that are
+not substituted, plus the domain of each substitution whose dimension
+the base actually uses. Substitutions for unused dimensions contribute
+nothing.
 
 ### cacheRead
 

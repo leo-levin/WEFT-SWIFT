@@ -222,8 +222,80 @@ public enum IRTransformations {
             }
             return .index(bundle: bundle, indexExpr: applyRemap(to: indexExpr, substitutions: substitutions))
 
+        case .remap(let innerBase, let innerSubstitutions):
+            // A remap of a remap composes: the inner base is evaluated at the inner
+            // coordinates, which are themselves evaluated at the outer coordinates.
+            // The base is left alone, because the composed remap re-evaluates it.
+            return .remap(
+                base: innerBase,
+                substitutions: composeRemaps(inner: innerSubstitutions, outer: substitutions)
+            )
+
         default:
             return expr.mapChildren { applyRemap(to: $0, substitutions: substitutions) }
+        }
+    }
+
+    /// The single remap equivalent to applying `inner` and then `outer`.
+    ///
+    /// Each coordinate the inner remap binds becomes its inner expression evaluated
+    /// at the outer coordinates. Each coordinate only the outer remap binds keeps its
+    /// outer expression. So `img[@x = @y][@y = @t]` is `img[@x = @t, @y = @t]`.
+    public static func composeRemaps(
+        inner: [String: IRExpr],
+        outer: [String: IRExpr]
+    ) -> [String: IRExpr] {
+        var composed = inner.mapValues { applyRemap(to: $0, substitutions: outer) }
+        for (key, value) in outer where composed[key] == nil {
+            composed[key] = value
+        }
+        return composed
+    }
+
+    /// The expression of a remap's base with bundle references inlined, so the remap
+    /// re-evaluates the whole signal at the new coordinates, not just its top level.
+    ///
+    /// The base itself is always resolved to its definition (as `getDirectExpression`
+    /// does). A reference found inside it is inlined only when `canInline` allows its
+    /// bundle (a backend passes the bundles it evaluates itself), the strand is not
+    /// stateful (a cache must not be duplicated), and inlining would not loop.
+    /// Anything else stays a reference, read at the current coordinates.
+    public static func expandForRemap(
+        _ base: IRExpr,
+        program: IRProgram,
+        canInline: (String) -> Bool
+    ) -> IRExpr {
+        func strandKey(_ expr: IRExpr) -> String? {
+            guard case .index(let bundle, let indexExpr) = expr, bundle != "me" else { return nil }
+            return "\(bundle).\(indexExpr)"
+        }
+
+        func expand(_ expr: IRExpr, visiting: Set<String>) -> IRExpr {
+            guard case .index(let bundle, _) = expr, let key = strandKey(expr) else {
+                return expr.mapChildren { expand($0, visiting: visiting) }
+            }
+            guard canInline(bundle), !visiting.contains(key) else { return expr }
+            let definition = getDirectExpression(expr, program: program)
+            guard definition != expr, !containsState(definition) else { return expr }
+            return expand(definition, visiting: visiting.union([key]))
+        }
+
+        let definition = getDirectExpression(base, program: program)
+        let visiting: Set<String> = strandKey(base).map { [$0] } ?? []
+        return expand(definition, visiting: visiting)
+    }
+
+    /// Whether an expression reads or writes state (a cache or a cache read).
+    public static func containsState(_ expr: IRExpr) -> Bool {
+        switch expr {
+        case .cacheRead:
+            return true
+        case .builtin(let name, _) where name == "cache":
+            return true
+        default:
+            var found = false
+            expr.forEachChild { if !found { found = containsState($0) } }
+            return found
         }
     }
 

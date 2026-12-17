@@ -398,7 +398,8 @@ public class WeftParser {
 
         // Pull: expr[@x = e1, @y = e2] — simultaneous coordinate substitution.
         // Lowers to the same node as the remap form expr(me.x ~ e1, me.y ~ e2).
-        if check(.leftBracket) && peek(offset: 1).token == .at {
+        // Pulls chain: img[@x = ...][@y = ...] applies them in turn.
+        while check(.leftBracket) && peek(offset: 1).token == .at {
             expr = try parsePullExpr(base: expr)
         }
 
@@ -568,12 +569,8 @@ public class WeftParser {
         }
 
         // Coordinate: @name is shorthand for me.name (@x, @y, @t, ...)
-        if match(.at) {
-            let nameToken = try consume(.identifier(""), "coordinate name after @")
-            guard case .identifier(let name) = nameToken.token else {
-                throw ParseError.invalidSyntax("Expected coordinate name after @", loc)
-            }
-            return .strandAccess(StrandAccess(bundle: .named("me"), accessor: .name(name)))
+        if check(.at) {
+            return .strandAccess(try parseCoordinate())
         }
 
         // Identifier (possibly tag, spindle call, or strand access)
@@ -608,24 +605,32 @@ public class WeftParser {
         throw ParseError.unexpectedToken(expected: "expression", found: peek().token, location: loc)
     }
 
-    private func parsePullExpr(base: Expr) throws -> Expr {
-        // "[" "@" ident "=" Expr ("," "@" ident "=" Expr)* "]"
+    /// "@" ident — a runtime coordinate, as the strand access me.ident.
+    private func parseCoordinate() throws -> StrandAccess {
         let loc = currentLocation
+        try consume(.at, "@")
+        guard case .identifier(let name) = peek().token else {
+            throw ParseError.invalidSyntax("Expected coordinate name after @", loc)
+        }
+        advance()
+        return StrandAccess(bundle: .named("me"), accessor: .name(name))
+    }
+
+    /// "[" Coordinate "=" Expr ("," Coordinate "=" Expr)* "]"
+    private func parsePullExpr(base: Expr) throws -> Expr {
         try consume(.leftBracket, "[")
 
         var remappings: [RemapArg] = []
         repeat {
-            try consume(.at, "@")
-            let nameToken = try consume(.identifier(""), "coordinate name after @")
-            guard case .identifier(let name) = nameToken.token else {
-                throw ParseError.invalidSyntax("Expected coordinate name after @", loc)
+            let loc = currentLocation
+            let coordinate = try parseCoordinate()
+            // The substitutions form a map, so binding a coordinate twice would
+            // silently keep only one of the values.
+            if remappings.contains(where: { $0.domain == coordinate }) {
+                throw ParseError.invalidSyntax("Coordinate bound twice in one pull", loc)
             }
             try consume(.equal, "=")
-            let value = try parseExpr()
-            remappings.append(RemapArg(
-                domain: StrandAccess(bundle: .named("me"), accessor: .name(name)),
-                expr: value
-            ))
+            remappings.append(RemapArg(domain: coordinate, expr: try parseExpr()))
         } while match(.comma)
 
         try consume(.rightBracket, "]")

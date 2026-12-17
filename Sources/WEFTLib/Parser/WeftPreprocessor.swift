@@ -177,7 +177,9 @@ public class WeftPreprocessor {
     /// Matches: #include "path" with optional leading whitespace and trailing comment
     /// Does NOT match if inside a comment (handled separately)
     private static let includePattern = try! NSRegularExpression(
-        pattern: #"^(\s*)#include\s+"([^"]+)"(\s*(//.*)?)?$"#,
+        // `*` rather than `+`: an empty path must still match so it is reported as
+        // emptyIncludePath instead of passing through as an ordinary line.
+        pattern: #"^(\s*)#include\s+"([^"]*)"(\s*(//.*)?)?$"#,
         options: []
     )
 

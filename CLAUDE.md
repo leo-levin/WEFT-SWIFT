@@ -140,7 +140,15 @@ trail.val = cache(max(dot.val, trail.val * 0.95), 2, 1, me.t)
 
 // Range expansion in patterns
 prev[r,g,b] = current -> {cache(0..3, 2, 1, me.t)}
+
+// Newer forms (same IR as the older ones)
+glow.val = sin(@t) * @x                // @x is me.x
+shifted[r,g,b] = img[@x = @x - 0.1]    // pull, same as img(me.x ~ me.x - 0.1)
+flipped[r,g,b] = img[@x = @y, @y = @x] // simultaneous: a transpose
 ```
+
+A pull re-evaluates its base through the bundles it depends on, and chained
+pulls (`img[...][...]`) compose. See the `remap` section of `Docs/ir-json-spec.md`.
 
 ## Known Issues / Technical Debt
 
