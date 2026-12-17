@@ -1,6 +1,14 @@
 // WeftDesugar.swift - AST-to-AST desugaring pass
 //
-// Transforms $name(expr) tag expressions into synthetic bundles.
+// 1. back(s) is s one step earlier, where a step is one tick of t: a frame for
+//    visuals, a sample for audio. It is a cache, cache(s, 2, 1, me.t), so a signal may
+//    refer to itself through back: `trail = max(dot, back(trail) * 0.95)`.
+//    At top level each back(s) becomes its own bundle, `_back_N = cache(s, 2, 1, me.t)`,
+//    because the runtime's cycle breaking expects a cache to be a whole bundle. Inside
+//    a spindle (whose parameters a top-level bundle can't see) it stays inline, and
+//    the runtime's spindle cache inlining handles it.
+//
+// 2. $name(expr) tag expressions become synthetic bundles.
 // Example:
 //   bar[x] = foo.x * $speed(12) + $speed
 // Desugars to:
@@ -13,8 +21,12 @@ public class WeftDesugar {
 
     public init() {}
 
-    /// Desugar a WeftProgram, replacing tag expressions with synthetic bundles.
+    /// Desugar a WeftProgram: rewrite back(s), then replace tag expressions with synthetic bundles.
     public func desugar(_ program: WeftProgram) -> WeftProgram {
+        let steps = StepRewriter(program: program)
+        let rewritten = program.statements.map(steps.rewrite)
+        let program = WeftProgram(statements: steps.closingLoops(rewritten + steps.bundles))
+
         // Phase 1: Collect all tag definitions from all statements
         var tagDefs: [String: Expr] = [:]  // $name -> expr (first definition wins)
         for stmt in program.statements {
@@ -150,24 +162,10 @@ public class WeftDesugar {
         }
     }
 
+    // MARK: - Tags
+
     private func rewriteBody(_ body: [BodyStatement], tags: [String: Expr]) -> [BodyStatement] {
-        body.map { bodyStmt -> BodyStatement in
-            switch bodyStmt {
-            case .bundleDecl(let decl):
-                return .bundleDecl(BundleDecl(
-                    name: decl.name,
-                    outputs: decl.outputs,
-                    expr: rewriteExpr(decl.expr, tags: tags)
-                ))
-            case .returnAssign(let ret):
-                return .returnAssign(ReturnAssign(
-                    index: ret.index,
-                    expr: rewriteExpr(ret.expr, tags: tags)
-                ))
-            case .returnList(let exprs):
-                return .returnList(exprs.map { rewriteExpr($0, tags: tags) })
-            }
-        }
+        body.map { $0.mapExprs { rewriteExpr($0, tags: tags) } }
     }
 
     private func rewriteExpr(_ expr: Expr, tags: [String: Expr]) -> Expr {
@@ -180,70 +178,157 @@ public class WeftDesugar {
             // Replace bare $name with $name.0
             return .strandAccess(StrandAccess(bundle: .named(name), accessor: .index(0)))
 
-        case .binaryOp(let op):
-            return .binaryOp(BinaryOp(
-                left: rewriteExpr(op.left, tags: tags),
-                op: op.op,
-                right: rewriteExpr(op.right, tags: tags)
-            ))
-
-        case .unaryOp(let op):
-            return .unaryOp(UnaryOp(
-                op: op.op,
-                operand: rewriteExpr(op.operand, tags: tags)
-            ))
-
-        case .spindleCall(let call):
-            return .spindleCall(SpindleCall(
-                name: call.name,
-                args: call.args.map { rewriteExpr($0, tags: tags) }
-            ))
-
-        case .callExtract(let extract):
-            return .callExtract(CallExtract(
-                call: rewriteExpr(extract.call, tags: tags),
-                index: extract.index
-            ))
-
-        case .remapExpr(let remap):
-            return .remapExpr(RemapExpr(
-                base: rewriteExpr(remap.base, tags: tags),
-                remappings: remap.remappings.map { r in
-                    RemapArg(domain: r.domain, expr: rewriteExpr(r.expr, tags: tags))
-                }
-            ))
-
-        case .bundleLit(let elements):
-            return .bundleLit(elements.map { rewriteExpr($0, tags: tags) })
-
-        case .chainExpr(let chain):
-            return .chainExpr(ChainExpr(
-                base: rewriteExpr(chain.base, tags: tags),
-                patterns: chain.patterns.map { pattern in
-                    switch pattern.content {
-                    case .inline(let outputs):
-                        return PatternBlock(outputs: outputs.map { output in
-                            PatternOutput(value: rewriteExpr(output.value, tags: tags))
-                        })
-                    case .fullBody(let body):
-                        return PatternBlock(body: rewriteBody(body, tags: tags))
-                    }
-                }
-            ))
-
-        case .strandAccess(let access):
-            var newBundle = access.bundle
-            if case .bundleLit(let elements) = access.bundle {
-                newBundle = .bundleLit(elements.map { rewriteExpr($0, tags: tags) })
-            }
-            var newAccessor = access.accessor
-            if case .expr(let inner) = access.accessor {
-                newAccessor = .expr(rewriteExpr(inner, tags: tags))
-            }
-            return .strandAccess(StrandAccess(bundle: newBundle, accessor: newAccessor))
-
-        case .number, .string, .identifier, .rangeExpr:
-            return expr
+        default:
+            return expr.mapChildren { rewriteExpr($0, tags: tags) }
         }
+    }
+}
+
+// MARK: - back
+
+/// Rewrites back(s) into caches; see the file header.
+private final class StepRewriter {
+    /// Synthetic `_back_N` bundles. They go after the program's own statements, so a
+    /// signal that reads itself through back is lowered (and its width known) first.
+    private(set) var bundles: [Statement] = []
+    private var takenNames: Set<String>
+
+    init(program: WeftProgram) {
+        takenNames = Set(program.statements.map { stmt -> String in
+            switch stmt {
+            case .bundleDecl(let decl): return decl.name
+            case .spindleDef(let def): return def.name
+            }
+        })
+    }
+
+    func rewrite(_ stmt: Statement) -> Statement {
+        switch stmt {
+        case .bundleDecl(let decl):
+            return .bundleDecl(BundleDecl(name: decl.name, outputs: decl.outputs, expr: rewriteTopLevel(decl.expr)))
+        case .spindleDef(let def):
+            return .spindleDef(SpindleDef(
+                name: def.name,
+                params: def.params,
+                body: def.body.map { $0.mapExprs(Self.rewriteInline) }
+            ))
+        }
+    }
+
+    /// back(s) -> a reference to a new bundle `_back_N = cache(s, 2, 1, me.t)`.
+    private func rewriteTopLevel(_ expr: Expr) -> Expr {
+        guard let value = Self.backArgument(expr) else {
+            return expr.mapChildren(rewriteTopLevel)
+        }
+        let name = freshName()
+        // One explicit strand: a cache is one value, and an explicit width lets the
+        // signal that uses this bundle infer its own width before this one is lowered.
+        bundles.append(.bundleDecl(BundleDecl(name: name, outputs: [.index(0)], expr: Self.cache(rewriteTopLevel(value)))))
+        return .identifier(name)
+    }
+
+    /// back(s) -> cache(s, 2, 1, me.t), in place.
+    private static func rewriteInline(_ expr: Expr) -> Expr {
+        guard let value = backArgument(expr) else {
+            return expr.mapChildren(rewriteInline)
+        }
+        return cache(rewriteInline(value))
+    }
+
+    private static func backArgument(_ expr: Expr) -> Expr? {
+        guard case .spindleCall(let call) = expr, call.name == "back", call.args.count == 1 else { return nil }
+        return call.args[0]
+    }
+
+    /// cache(value, historySize, tapIndex, signal): value from `tapIndex` ticks of `signal` ago.
+    private static func cache(_ value: Expr) -> Expr {
+        let time = Expr.strandAccess(StrandAccess(bundle: .named("me"), accessor: .name("t")))
+        return .spindleCall(SpindleCall(name: "cache", args: [value, .number(2), .number(1), time]))
+    }
+
+    // MARK: Feedback loops
+
+    /// The statements with each `_back_N` whose value leads back to `_back_N` rewritten
+    /// so that its value refers to `_back_N` directly: every bundle on the loop is
+    /// inlined into the value. The runtime breaks a feedback loop only when a cache's
+    /// value refers to the cache's own bundle. For example `count = back(count) + 1`:
+    ///
+    ///     count = _back_1 + 1;  _back_1 = cache(count, ...)
+    ///     count = _back_1 + 1;  _back_1 = cache(_back_1 + 1, ...)
+    ///
+    /// Only one-strand bundles are inlined, as back yields one strand.
+    func closingLoops(_ statements: [Statement]) -> [Statement] {
+        var definitions: [String: Expr] = [:]
+        for case .bundleDecl(let decl) in statements where decl.outputs.count <= 1 {
+            definitions[decl.name] = decl.expr
+        }
+        let dependencies = definitions.mapValues { Self.referencedBundles(in: $0) }
+
+        return statements.map { stmt in
+            guard case .bundleDecl(let decl) = stmt, decl.name.hasPrefix("_back_"),
+                  case .spindleCall(let cache) = decl.expr else { return stmt }
+
+            let onLoop = Self.bundles(reaching: decl.name, dependencies: dependencies)
+            func inline(_ expr: Expr, path: Set<String>) -> Expr {
+                if let name = Self.bundleReference(expr), onLoop.contains(name), !path.contains(name),
+                   let definition = definitions[name] {
+                    return inline(definition, path: path.union([name]))
+                }
+                return expr.mapChildren { inline($0, path: path) }
+            }
+
+            var args = cache.args
+            args[0] = inline(args[0], path: [decl.name])
+            return .bundleDecl(BundleDecl(
+                name: decl.name,
+                outputs: decl.outputs,
+                expr: .spindleCall(SpindleCall(name: cache.name, args: args))
+            ))
+        }
+    }
+
+    /// The bundle a whole expression reads: `name` or `name.strand`.
+    private static func bundleReference(_ expr: Expr) -> String? {
+        switch expr {
+        case .identifier(let name):
+            return name
+        case .strandAccess(let access):
+            if case .named(let name) = access.bundle, name != "me" { return name }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private static func referencedBundles(in expr: Expr) -> Set<String> {
+        var found: Set<String> = []
+        func collect(_ expr: Expr) -> Expr {
+            if let name = bundleReference(expr) { found.insert(name) }
+            return expr.mapChildren(collect)
+        }
+        _ = collect(expr)
+        return found
+    }
+
+    /// Every bundle with a dependency path to `target`.
+    private static func bundles(reaching target: String, dependencies: [String: Set<String>]) -> Set<String> {
+        var reaching: Set<String> = []
+        var frontier: Set<String> = [target]
+        while !frontier.isEmpty {
+            let next = Set(dependencies.compactMap { name, deps in
+                !reaching.contains(name) && !deps.isDisjoint(with: frontier) ? name : nil
+            })
+            reaching.formUnion(next)
+            frontier = next
+        }
+        return reaching
+    }
+
+    private func freshName() -> String {
+        var n = bundles.count + 1
+        while takenNames.contains("_back_\(n)") { n += 1 }
+        let name = "_back_\(n)"
+        takenNames.insert(name)
+        return name
     }
 }

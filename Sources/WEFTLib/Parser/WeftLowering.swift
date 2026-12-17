@@ -397,7 +397,15 @@ public class WeftLowering {
             if let scope = scope, scope.params.contains(name) {
                 return .param(name)
             }
-            throw LoweringError.unknownIdentifier(name)
+            // A bare name is the one strand of a one-strand signal: `cols` for `cols = 50`.
+            // lowerToStrands resolves bundles and locals by name and checks the width.
+            let isSignal = bundleInfo[name] != nil
+                || scope?.locals[name] != nil
+                || patternLocals?[name] != nil
+            guard isSignal else {
+                throw LoweringError.unknownIdentifier(name)
+            }
+            return try lowerToStrands(expr, width: 1, subs: subs)[0]
 
         case .strandAccess(let access):
             if access.bundle == nil {

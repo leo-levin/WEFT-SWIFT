@@ -61,7 +61,7 @@ class WeftTokenizer {
     private var nsOffset: Int  // track NSRange offset
 
     private static let keywords: Set<String> = [
-        "spindle", "display", "camera", "play", "microphone", "return"
+        "spindle", "display", "camera", "play", "microphone", "return", "where", "back"
     ]
 
     init(source: String) {

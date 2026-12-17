@@ -252,36 +252,45 @@ public enum IRTransformations {
         return composed
     }
 
-    /// The expression of a remap's base with bundle references inlined, so the remap
+    /// The expression of a remap's base with its dependencies inlined, so the remap
     /// re-evaluates the whole signal at the new coordinates, not just its top level.
     ///
     /// The base itself is always resolved to its definition (as `getDirectExpression`
-    /// does). A reference found inside it is inlined only when `canInline` allows its
-    /// bundle (a backend passes the bundles it evaluates itself), the strand is not
-    /// stateful (a cache must not be duplicated), and inlining would not loop.
-    /// Anything else stays a reference, read at the current coordinates.
+    /// does). Inside it, bundle references and spindle calls are inlined too, so a
+    /// coordinate used anywhere below is remapped. A bundle reference is inlined only
+    /// when `canInline` allows its bundle (a backend passes the bundles it evaluates
+    /// itself). Nothing stateful is inlined (a cache must not be duplicated), and
+    /// nothing is inlined into itself. What isn't inlined is read at the current
+    /// coordinates, though its arguments are still expanded.
     public static func expandForRemap(
         _ base: IRExpr,
         program: IRProgram,
         canInline: (String) -> Bool
     ) -> IRExpr {
-        func strandKey(_ expr: IRExpr) -> String? {
-            guard case .index(let bundle, let indexExpr) = expr, bundle != "me" else { return nil }
-            return "\(bundle).\(indexExpr)"
+        /// What an inlinable node is called while it is being expanded, to stop loops.
+        func inlineKey(_ expr: IRExpr) -> String? {
+            switch expr {
+            case .index(let bundle, let indexExpr) where bundle != "me":
+                return canInline(bundle) ? "\(bundle).\(indexExpr)" : nil
+            case .call(let spindle, _), .extract(.call(let spindle, _), _):
+                return "\(spindle)()"
+            default:
+                return nil
+            }
         }
 
         func expand(_ expr: IRExpr, visiting: Set<String>) -> IRExpr {
-            guard case .index(let bundle, _) = expr, let key = strandKey(expr) else {
-                return expr.mapChildren { expand($0, visiting: visiting) }
+            if let key = inlineKey(expr), !visiting.contains(key) {
+                let definition = getDirectExpression(expr, program: program)
+                if definition != expr, !containsState(definition) {
+                    return expand(definition, visiting: visiting.union([key]))
+                }
             }
-            guard canInline(bundle), !visiting.contains(key) else { return expr }
-            let definition = getDirectExpression(expr, program: program)
-            guard definition != expr, !containsState(definition) else { return expr }
-            return expand(definition, visiting: visiting.union([key]))
+            return expr.mapChildren { expand($0, visiting: visiting) }
         }
 
         let definition = getDirectExpression(base, program: program)
-        let visiting: Set<String> = strandKey(base).map { [$0] } ?? []
+        let visiting: Set<String> = inlineKey(base).map { [$0] } ?? []
         return expand(definition, visiting: visiting)
     }
 

@@ -205,7 +205,14 @@ public class Coordinator: CameraCaptureDelegate {
         let t4 = CFAbsoluteTimeGetCurrent()
 
         // Analyze cache nodes (now sees correct target references after spindle inlining)
-        cacheManager.analyze(program: mutableProgramForInlining, annotations: annotations)
+        let bundlesOn = { (backend: String) in
+            Set(swatches.swatches.filter { $0.backend == backend }.flatMap(\.bundles))
+        }
+        cacheManager.analyze(
+            program: mutableProgramForInlining,
+            annotations: annotations,
+            audioBundles: bundlesOn(AudioBackend.identifier).subtracting(bundlesOn(MetalBackend.identifier))
+        )
 
         // Transform program to break cache cycles (replace back-references with cacheRead)
         if var mutableProgram = self.program {

@@ -36,6 +36,7 @@ public enum Token: Equatable {
     // Keywords
     case spindle
     case `return`
+    case `where`
 
     // Literals
     case identifier(String)
@@ -51,6 +52,7 @@ public enum Token: Equatable {
     case percent        // %
     case tilde          // ~
     case at             // @ (coordinate sigil: @x is shorthand for me.x)
+    case semicolon      // ; (optional separator between where bindings)
 
     // Operators - Comparison
     case equalEqual     // ==
@@ -132,7 +134,8 @@ public class WeftTokenizer {
 
     private static let keywords: [String: Token] = [
         "spindle": .spindle,
-        "return": .return
+        "return": .return,
+        "where": .where
     ]
 
     public init(source: String) {
@@ -329,6 +332,7 @@ public class WeftTokenizer {
         case "%": singleCharToken = .percent
         case "~": singleCharToken = .tilde
         case "@": singleCharToken = .at
+        case ";": singleCharToken = .semicolon
         case "<": singleCharToken = .less
         case ">": singleCharToken = .greater
         case "!": singleCharToken = .bang

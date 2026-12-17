@@ -392,3 +392,79 @@ extension Statement: CustomStringConvertible {
         }
     }
 }
+
+// MARK: - Traversal
+
+extension Expr {
+    /// This expression with `transform` applied to each direct child expression.
+    /// Leaves (numbers, strings, identifiers, ranges) are returned unchanged.
+    /// Passes that rewrite a few node kinds handle those and recurse through this.
+    public func mapChildren(_ transform: (Expr) -> Expr) -> Expr {
+        switch self {
+        case .number, .string, .identifier, .rangeExpr:
+            return self
+
+        case .binaryOp(let op):
+            return .binaryOp(BinaryOp(left: transform(op.left), op: op.op, right: transform(op.right)))
+
+        case .unaryOp(let op):
+            return .unaryOp(UnaryOp(op: op.op, operand: transform(op.operand)))
+
+        case .spindleCall(let call):
+            return .spindleCall(SpindleCall(name: call.name, args: call.args.map(transform)))
+
+        case .callExtract(let extract):
+            return .callExtract(CallExtract(call: transform(extract.call), index: extract.index))
+
+        case .remapExpr(let remap):
+            return .remapExpr(RemapExpr(
+                base: transform(remap.base),
+                remappings: remap.remappings.map { RemapArg(domain: $0.domain, expr: transform($0.expr)) }
+            ))
+
+        case .bundleLit(let elements):
+            return .bundleLit(elements.map(transform))
+
+        case .chainExpr(let chain):
+            return .chainExpr(ChainExpr(
+                base: transform(chain.base),
+                patterns: chain.patterns.map { pattern in
+                    switch pattern.content {
+                    case .inline(let outputs):
+                        return PatternBlock(outputs: outputs.map { PatternOutput(value: transform($0.value)) })
+                    case .fullBody(let body):
+                        return PatternBlock(body: body.map { $0.mapExprs(transform) })
+                    }
+                }
+            ))
+
+        case .strandAccess(let access):
+            var bundle = access.bundle
+            if case .bundleLit(let elements) = access.bundle {
+                bundle = .bundleLit(elements.map(transform))
+            }
+            var accessor = access.accessor
+            if case .expr(let inner) = access.accessor {
+                accessor = .expr(transform(inner))
+            }
+            return .strandAccess(StrandAccess(bundle: bundle, accessor: accessor))
+
+        case .tagExpr(let tag):
+            return .tagExpr(TagExpr(name: tag.name, expr: transform(tag.expr)))
+        }
+    }
+}
+
+extension BodyStatement {
+    /// This statement with `transform` applied to each expression it holds.
+    public func mapExprs(_ transform: (Expr) -> Expr) -> BodyStatement {
+        switch self {
+        case .bundleDecl(let decl):
+            return .bundleDecl(BundleDecl(name: decl.name, outputs: decl.outputs, expr: transform(decl.expr)))
+        case .returnAssign(let ret):
+            return .returnAssign(ReturnAssign(index: ret.index, expr: transform(ret.expr)))
+        case .returnList(let exprs):
+            return .returnList(exprs.map(transform))
+        }
+    }
+}

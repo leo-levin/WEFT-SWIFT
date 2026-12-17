@@ -110,9 +110,18 @@ public class CacheManager {
     // MARK: - Analysis
 
     /// Analyze IR to find all cache nodes and create descriptors
-    public func analyze(program: IRProgram, annotations: IRAnnotatedProgram) {
+    /// Bundles that run only on the audio backend, for the analysis in progress.
+    private var audioOnlyBundles: Set<String> = []
+
+    /// Find the caches in a program and decide where each one's history lives.
+    ///
+    /// - Parameter audioBundles: bundles that run only on the audio backend. A cache in
+    ///   one of them keeps an audio delay line even if it touches no audio hardware
+    ///   (e.g. a feedback signal that only feeds `play`).
+    public func analyze(program: IRProgram, annotations: IRAnnotatedProgram, audioBundles: Set<String> = []) {
         descriptors = []
         nextBufferIndex = 0
+        audioOnlyBundles = audioBundles
 
         // Scan bundle strand expressions, inlining spindle calls to find caches inside them
         for (bundleName, bundle) in program.bundles {
@@ -160,10 +169,12 @@ public class CacheManager {
                     tapIndex = 0
                 }
 
-                // Determine domain from hardware requirements
+                // Domain: where the bundle runs. Audio hardware decides it; otherwise
+                // a bundle that runs only on the audio backend is audio.
                 let hardware = annotations.bundleHardware(bundleName)
                 let backendId = BackendRegistry.shared.backendFor(hardware: hardware)
-                let domain: CacheDomain = (backendId == AudioBackend.identifier) ? .audio : .visual
+                let isAudio = backendId == AudioBackend.identifier || audioOnlyBundles.contains(bundleName)
+                let domain: CacheDomain = isAudio ? .audio : .visual
 
                 // Check for duplicates - same bundle/strand/value/signal means same cache
                 let isDuplicate = descriptors.contains { existing in
@@ -452,9 +463,10 @@ public class CacheManager {
             signalCount = width * height
 
         case .audio:
-            // Shared delay line: history_size + 1 (extra element stores write index)
+            // Shared delay line: history_size + 1 (extra element stores write index).
+            // The signal buffer holds [last signal, current output].
             historyCount = descriptor.historySize + 1
-            signalCount = 1
+            signalCount = 2
         }
 
         // Allocate history buffer
@@ -477,6 +489,9 @@ public class CacheManager {
             let ptr = signalMTL.contents().assumingMemoryBound(to: Float.self)
             for i in 0..<signalCount {
                 ptr[i] = Float.nan
+            }
+            if descriptor.domain == .audio {
+                ptr[1] = 0  // an audio cache outputs 0 until it has history
             }
             let signalBuffer = CacheBuffer(
                 name: "\(descriptor.id).signal",
@@ -522,64 +537,55 @@ public class CacheManager {
 
     // MARK: - Audio Cache Operations (called from AudioCodeGen closures)
 
-    /// Tick audio cache: store value if signal changed
-    /// Returns the tapped value
+    /// Advance an audio cache to `signal`, and return its output for this tick.
     ///
-    /// Thread safety: This method is called from the audio render callback, which
-    /// runs on a single real-time thread. The method is safe for single-threaded
-    /// access. Do not call `allocateBuffers()` while audio playback is active.
+    /// A cache's output at a tick is the value written `tapIndex` ticks earlier (for
+    /// tap 0, this tick's value). The output is fixed before `value` is evaluated, so
+    /// a cache whose value reads the cache itself (feedback, e.g. from `back`) sees
+    /// this tick's output, the same value as every other reader. The cache ticks only
+    /// when `signal` changes; otherwise this returns the current output.
     ///
-    /// The write index is stored at historyBuffer[historySize] (one extra element)
-    /// to avoid dictionary access in the hot path.
+    /// Call only from the audio render thread. Do not call `allocateBuffers()` while
+    /// audio playback is active.
     public func tickAudioCache(
         descriptor: CacheNodeDescriptor,
-        value: Float,
-        signal: Float
+        signal: Float,
+        value: () -> Float
     ) -> Float {
         guard let historyBuffer = buffers[descriptor.historyBufferIndex],
-              let signalBuffer = buffers[descriptor.signalBufferIndex] else {
-            return value
+              let stateBuffer = buffers[descriptor.signalBufferIndex] else {
+            return value()
         }
 
-        let historyPtr = historyBuffer.floatPointer
-        let signalPtr = signalBuffer.floatPointer
+        let historySize = descriptor.historySize
+        let history = historyBuffer.floatPointer
+        let state = stateBuffer.floatPointer  // [last signal, current output]
 
-        let prevSignal = signalPtr[0]
-        let shouldTick = prevSignal.isNaN || prevSignal != signal
-
-        // Write index stored at end of history buffer (avoids dictionary in hot path)
-        let writeIdxPtr = historyPtr.advanced(by: descriptor.historySize)
-        var writeIdx = Int(writeIdxPtr.pointee)
-
-        if shouldTick {
-            signalPtr[0] = signal
-
-            // Circular buffer: store at write position, advance index
-            historyPtr[writeIdx] = value
-            writeIdx = (writeIdx + 1) % descriptor.historySize
-            writeIdxPtr.pointee = Float(writeIdx)
+        let previousSignal = state[0]
+        guard previousSignal.isNaN || previousSignal != signal else {
+            return state[1]
         }
+        state[0] = signal
 
-        // Read from tap position (relative to current write position)
-        let readIdx = (writeIdx - 1 - descriptor.tapIndex + descriptor.historySize * 2) % descriptor.historySize
-        return historyPtr[readIdx]
+        // The write index (the next slot to write) is stored after the history.
+        let writeIndexSlot = history.advanced(by: historySize)
+        let writeIndex = Int(writeIndexSlot.pointee)
+        let tap = min(descriptor.tapIndex, historySize - 1)
+
+        if tap > 0 {
+            state[1] = history[(writeIndex - tap + historySize) % historySize]
+        }
+        let newValue = value()
+        history[writeIndex] = newValue
+        writeIndexSlot.pointee = Float((writeIndex + 1) % historySize)
+        if tap == 0 {
+            state[1] = newValue
+        }
+        return state[1]
     }
 
-    /// Read from audio cache without ticking (for cacheRead expressions)
-    /// Returns the value at the specified tap index
-    public func readAudioCache(descriptor: CacheNodeDescriptor, tapIndex: Int) -> Float {
-        guard let historyBuffer = buffers[descriptor.historyBufferIndex] else {
-            return 0.0
-        }
-
-        let historyPtr = historyBuffer.floatPointer
-
-        // Write index stored at end of history buffer
-        let writeIdx = Int(historyPtr.advanced(by: descriptor.historySize).pointee)
-
-        // Read from tap position (relative to current write position)
-        let clampedTap = min(tapIndex, descriptor.historySize - 1)
-        let readIdx = (writeIdx - 1 - clampedTap + descriptor.historySize * 2) % descriptor.historySize
-        return historyPtr[readIdx]
+    /// The current output of an audio cache (see `tickAudioCache`), without ticking it.
+    public func readAudioCache(descriptor: CacheNodeDescriptor) -> Float {
+        buffers[descriptor.signalBufferIndex]?.floatPointer[1] ?? 0
     }
 }

@@ -51,6 +51,7 @@ public class AudioCodeGen {
         let channelEvaluators = try playBundle.strands.sorted(by: { $0.index < $1.index }).map { strand in
             try buildEvaluator(for: strand.expr)
         }
+        let cacheTicks = try buildCacheTicks()
 
         // Return a render function that evaluates all channels
         return { (sampleIndex: Int, time: Double, sampleRate: Double) -> (Float, Float) in
@@ -59,6 +60,10 @@ public class AudioCodeGen {
                 time: time,
                 sampleRate: sampleRate
             )
+
+            for tick in cacheTicks {
+                _ = tick(context)
+            }
 
             // Evaluate channels
             let left = channelEvaluators.count > 0 ? channelEvaluators[0](context) : 0.0
@@ -202,11 +207,7 @@ public class AudioCodeGen {
                         if cacheKey == descKey1 || cacheKey == descKey2 {
                             // This is a reference to a cache location - return cache read
                             let manager = self.cacheManager
-                            let tapIndex = min(descriptor.tapIndex, descriptor.historySize - 1)
-                            return { _ in
-                                guard let mgr = manager else { return 0.0 }
-                                return mgr.readAudioCache(descriptor: descriptor, tapIndex: tapIndex)
-                            }
+                            return { _ in manager?.readAudioCache(descriptor: descriptor) ?? 0.0 }
                         }
                     }
                 }
@@ -288,19 +289,14 @@ public class AudioCodeGen {
             let remapped = IRTransformations.applyRemap(to: expanded, substitutions: substitutions)
             return try buildEvaluator(for: remapped)
 
-        case .cacheRead(let cacheId, let tapIndex):
-            // Read from cache history buffer (used to break cycles)
-            // Find the descriptor for this cacheId
+        case .cacheRead(let cacheId, _):
+            // A back-reference to a cache (placed by cycle breaking): the cache's output
+            // for this tick. The tap is the descriptor's own, so the node's is not needed.
             guard let descriptor = cacheDescriptors.first(where: { $0.id == cacheId }) else {
-                // Fallback: return 0 if no descriptor found
                 return { _ in 0.0 }
             }
             let manager = self.cacheManager
-            let clampedTap = min(tapIndex, descriptor.historySize - 1)
-            return { _ in
-                guard let mgr = manager else { return 0.0 }
-                return mgr.readAudioCache(descriptor: descriptor, tapIndex: clampedTap)
-            }
+            return { _ in manager?.readAudioCache(descriptor: descriptor) ?? 0.0 }
         }
     }
 
@@ -560,6 +556,40 @@ public class AudioCodeGen {
     }
 
     /// Build cache access closure that uses shared buffer via CacheManager
+    /// An expression with every bundle reference in one form, `.index(bundle, .num(i))`,
+    /// for matching a cache node to its descriptor. Cycle breaking rewrites a cache's
+    /// self-references to cacheRead nodes in the program but not in the descriptor,
+    /// and a strand may be referenced by name or by index.
+    private func normalizedReferences(_ expr: IRExpr) -> IRExpr {
+        switch expr {
+        case .cacheRead(let cacheId, _):
+            guard let descriptor = cacheDescriptors.first(where: { $0.id == cacheId }) else { return expr }
+            return .index(bundle: descriptor.bundleName, indexExpr: .num(Double(descriptor.strandIndex)))
+        case .index(let bundle, .param(let field)) where bundle != "me":
+            guard let strand = program.bundles[bundle]?.strands.first(where: { $0.name == field }) else { return expr }
+            return .index(bundle: bundle, indexExpr: .num(Double(strand.index)))
+        default:
+            return expr.mapChildren(normalizedReferences)
+        }
+    }
+
+    /// One evaluator per audio cache in this swatch, each of which ticks its cache.
+    ///
+    /// Run at the start of every sample. A cache an output reaches only by reference
+    /// (`trail` read by `play`, or the bundle `back` creates) is otherwise read but
+    /// never written. Ticking twice in one sample is harmless: a cache writes only
+    /// when its signal changes.
+    private func buildCacheTicks() throws -> [(AudioContext) -> Float] {
+        try cacheDescriptors.compactMap { descriptor in
+            guard swatch.bundles.contains(descriptor.bundleName),
+                  let strand = program.bundles[descriptor.bundleName]?.strands
+                      .first(where: { $0.index == descriptor.strandIndex }) else {
+                return nil
+            }
+            return try buildEvaluator(for: strand.expr)
+        }
+    }
+
     private func buildCacheAccess(args: [IRExpr]) throws -> (AudioContext) -> Float {
         // cache(value, history_size, tap_index, signal)
         guard args.count >= 4 else {
@@ -568,8 +598,9 @@ public class AudioCodeGen {
 
         // Find matching descriptor by comparing value and signal expressions
         // This is more robust than relying on traversal order
+        let value = normalizedReferences(args[0])
         guard let descriptor = cacheDescriptors.first(where: { desc in
-            desc.valueExpr == args[0] && desc.signalExpr == args[3]
+            desc.signalExpr == args[3] && normalizedReferences(desc.valueExpr) == value
         }) else {
             // Fallback: no descriptor available, just return value
             let valueEval = try buildEvaluator(for: args[0])
@@ -584,12 +615,9 @@ public class AudioCodeGen {
         let manager = self.cacheManager
 
         return { ctx in
-            let value = valueEval(ctx)
             let signal = signalEval(ctx)
-
-            // Use CacheManager's tick method for audio caches
-            guard let mgr = manager else { return value }
-            return mgr.tickAudioCache(descriptor: descriptor, value: value, signal: signal)
+            guard let mgr = manager else { return valueEval(ctx) }
+            return mgr.tickAudioCache(descriptor: descriptor, signal: signal) { valueEval(ctx) }
         }
     }
 }

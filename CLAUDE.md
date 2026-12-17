@@ -147,11 +147,39 @@ shifted[r,g,b] = img[@x = @x - 0.1]    // pull, same as img(me.x ~ me.x - 0.1)
 flipped[r,g,b] = img[@x = @y, @y = @x] // simultaneous: a transpose
 ```
 
-A pull re-evaluates its base through the bundles it depends on, and chained
-pulls (`img[...][...]`) compose. See the `remap` section of `Docs/ir-json-spec.md`.
+A pull re-evaluates its base through the bundles and functions it depends on,
+and chained pulls (`img[...][...]`) compose. See the `remap` section of
+`Docs/ir-json-spec.md`.
+
+```weft
+// Functions: a spindle with one return (or one per element of [a, b])
+rnd(n, key) = fract(sin(n * 12.9898 + key * 78.233) * 43758.5453)
+
+// where: syntactic substitution, any order; @coord bindings are a pull
+wander(n, key, t) = a + (b - a) * c
+  where {
+    clock = t * 0.5
+    a = rnd(n, key + floor(clock))
+    b = rnd(n, key + floor(clock) + 1)
+    c = fract(clock)
+  }
+mirrored = img where { @x = 1 - @x }
+
+// Bare names read one-strand signals
+cols = 50
+col = floor(@x * cols)
+
+// back(s): s one step earlier (a frame, or a sample); allows feedback
+trail = max(dot, back(trail) * 0.95)
+```
+
+`where` is resolved in the parser (`WeftWhere.swift`). `back` is desugared in
+`WeftDesugar.swift` to `cache(s, 2, 1, me.t)`, in its own `_back_N` bundle at
+top level. There is no `forward` yet: it needs a step size (`@dt`) that the
+backends do not expose.
 
 ## Known Issues / Technical Debt
 
 - Microphone input currently requires a `play` bundle even for visual-only programs (capture/playback coupling issue)
-- Audio backend may not have full feature parity with Metal backend (check cache support)
+- Audio backend may not have full feature parity with Metal backend. Audio caches now tick every sample even when an output only references them, and a feedback cache sees its own current output (see `CacheManager.tickAudioCache`); Metal keeps its own cache logic.
 - Multiple Claude instances have made patches; code organization could be improved

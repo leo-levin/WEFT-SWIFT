@@ -43,6 +43,7 @@ public class WeftParser {
         var statements: [Statement] = []
 
         while !isAtEnd {
+            if match(.semicolon) { continue }
             let stmt = try parseStatement()
             statements.append(stmt)
         }
@@ -116,7 +117,85 @@ public class WeftParser {
         if check(.spindle) {
             return .spindleDef(try parseSpindleDef())
         }
+        if case .identifier = peek().token, peek(offset: 1).token == .leftParen {
+            return .spindleDef(try parseFunctionDef())
+        }
         return .bundleDecl(try parseBundleDecl())
+    }
+
+    /// ident "(" IdentList? ")" "=" DefinitionExpr
+    ///
+    /// `f(a, b) = expr` is a spindle with one return; `f(a) = [e1, e2]` returns each element.
+    private func parseFunctionDef() throws -> SpindleDef {
+        let nameToken = try consume(.identifier(""), "function name")
+        guard case .identifier(let name) = nameToken.token else {
+            throw ParseError.invalidSyntax("Expected function name", nameToken.location)
+        }
+
+        try consume(.leftParen, "(")
+        let params = check(.rightParen) ? [] : try parseIdentList()
+        try consume(.rightParen, ")")
+        try consume(.equal, "=")
+
+        let body: BodyStatement
+        switch try parseDefinitionExpr() {
+        case .bundleLit(let elements):
+            body = .returnList(elements)
+        case let expr:
+            body = .returnAssign(ReturnAssign(index: 0, expr: expr))
+        }
+        return SpindleDef(name: name, params: params, body: [body])
+    }
+
+    /// The right-hand side of a definition: Expr ("where" WhereBlock)*
+    private func parseDefinitionExpr() throws -> Expr {
+        var expr = try parseExpr()
+        while check(.where) {
+            let loc = currentLocation
+            advance()
+            let block = try parseWhereBlock()
+            do {
+                expr = try block.apply(to: expr)
+            } catch let cycle as WhereCycleError {
+                throw ParseError.invalidSyntax(
+                    "where bindings refer to each other in a loop: \(cycle.path.joined(separator: " -> "))",
+                    loc
+                )
+            }
+        }
+        return expr
+    }
+
+    /// "{" (Binding ";"?)* "}" where Binding is `ident = DefinitionExpr` or `@ident = DefinitionExpr`.
+    private func parseWhereBlock() throws -> WhereBlock {
+        try consume(.leftBrace, "{")
+        var block = WhereBlock()
+
+        while !check(.rightBrace) && !isAtEnd {
+            let loc = currentLocation
+            if check(.at) {
+                let coordinate = try parseCoordinate()
+                if block.coordinates.contains(where: { $0.domain == coordinate }) {
+                    throw ParseError.invalidSyntax("Coordinate bound twice in one where block", loc)
+                }
+                try consume(.equal, "=")
+                block.coordinates.append(RemapArg(domain: coordinate, expr: try parseDefinitionExpr()))
+            } else {
+                guard case .identifier(let name) = peek().token else {
+                    throw ParseError.unexpectedToken(expected: "a binding (name = expr or @coord = expr)", found: peek().token, location: loc)
+                }
+                advance()
+                if block.names.contains(where: { $0.name == name }) {
+                    throw ParseError.invalidSyntax("'\(name)' is bound twice in one where block", loc)
+                }
+                try consume(.equal, "=")
+                block.names.append((name, try parseDefinitionExpr()))
+            }
+            _ = match(.semicolon)
+        }
+
+        try consume(.rightBrace, "}")
+        return block
     }
 
     private func parseBundleDecl() throws -> BundleDecl {
@@ -148,7 +227,7 @@ public class WeftParser {
         }
 
         try consume(.equal, "=")
-        let expr = try parseExpr()
+        let expr = try parseDefinitionExpr()
 
         return BundleDecl(name: name, outputs: outputs, expr: expr)
     }
@@ -242,7 +321,7 @@ public class WeftParser {
         }
 
         try consume(.equal, "=")
-        let expr = try parseExpr()
+        let expr = try parseDefinitionExpr()
 
         return .returnAssign(ReturnAssign(index: Int(n), expr: expr))
     }
