@@ -396,6 +396,12 @@ public class WeftParser {
             }
         }
 
+        // Pull: expr[@x = e1, @y = e2] — simultaneous coordinate substitution.
+        // Lowers to the same node as the remap form expr(me.x ~ e1, me.y ~ e2).
+        if check(.leftBracket) && peek(offset: 1).token == .at {
+            expr = try parsePullExpr(base: expr)
+        }
+
         // Check for remap postfix on arbitrary expression: expr(domain ~ remapExpr, ...)
         if check(.leftParen) && isRemapArgs() {
             expr = try parseRemapExpr(base: expr)
@@ -561,6 +567,15 @@ public class WeftParser {
             }
         }
 
+        // Coordinate: @name is shorthand for me.name (@x, @y, @t, ...)
+        if match(.at) {
+            let nameToken = try consume(.identifier(""), "coordinate name after @")
+            guard case .identifier(let name) = nameToken.token else {
+                throw ParseError.invalidSyntax("Expected coordinate name after @", loc)
+            }
+            return .strandAccess(StrandAccess(bundle: .named("me"), accessor: .name(name)))
+        }
+
         // Identifier (possibly tag, spindle call, or strand access)
         if case .identifier(let name) = peek().token {
             advance()
@@ -591,6 +606,30 @@ public class WeftParser {
         }
 
         throw ParseError.unexpectedToken(expected: "expression", found: peek().token, location: loc)
+    }
+
+    private func parsePullExpr(base: Expr) throws -> Expr {
+        // "[" "@" ident "=" Expr ("," "@" ident "=" Expr)* "]"
+        let loc = currentLocation
+        try consume(.leftBracket, "[")
+
+        var remappings: [RemapArg] = []
+        repeat {
+            try consume(.at, "@")
+            let nameToken = try consume(.identifier(""), "coordinate name after @")
+            guard case .identifier(let name) = nameToken.token else {
+                throw ParseError.invalidSyntax("Expected coordinate name after @", loc)
+            }
+            try consume(.equal, "=")
+            let value = try parseExpr()
+            remappings.append(RemapArg(
+                domain: StrandAccess(bundle: .named("me"), accessor: .name(name)),
+                expr: value
+            ))
+        } while match(.comma)
+
+        try consume(.rightBracket, "]")
+        return .remapExpr(RemapExpr(base: base, remappings: remappings))
     }
 
     private func parseRemapExpr(base: Expr) throws -> Expr {

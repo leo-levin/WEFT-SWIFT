@@ -50,6 +50,7 @@ public enum Token: Equatable {
     case caret          // ^
     case percent        // %
     case tilde          // ~
+    case at             // @ (coordinate sigil: @x is shorthand for me.x)
 
     // Operators - Comparison
     case equalEqual     // ==
@@ -327,6 +328,7 @@ public class WeftTokenizer {
         case "^": singleCharToken = .caret
         case "%": singleCharToken = .percent
         case "~": singleCharToken = .tilde
+        case "@": singleCharToken = .at
         case "<": singleCharToken = .less
         case ">": singleCharToken = .greater
         case "!": singleCharToken = .bang

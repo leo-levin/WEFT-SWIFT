@@ -473,6 +473,13 @@ public class WeftLowering {
 
     private func lowerToStrands(_ expr: Expr, width: Int, subs: [IRExpr]?) throws -> [IRExpr] {
         switch expr {
+        case .remapExpr(let remap) where width > 1:
+            // A remap or pull distributes over the strands of its base: every strand
+            // of a bundle gets the same substitutions (e.g. an image's r, g and b).
+            let substitutions = try lowerRemapSubstitutions(remap, subs: subs)
+            let baseStrands = try lowerToStrands(remap.base, width: width, subs: subs)
+            return baseStrands.map { .remap(base: $0, substitutions: substitutions) }
+
         case .bundleLit(let elements):
             var result: [IRExpr] = []
             for el in elements {
@@ -862,7 +869,14 @@ public class WeftLowering {
 
     private func lowerRemapExpr(_ remap: RemapExpr, subs: [IRExpr]?) throws -> IRExpr {
         let irBase = try lowerExpr(remap.base, subs: subs)
+        return .remap(base: irBase, substitutions: try lowerRemapSubstitutions(remap, subs: subs))
+    }
 
+    /// Lower the coordinate substitutions of a remap or pull, keyed by the domain
+    /// ("me.x", "img.0", ...). Every right-hand side is lowered against the original
+    /// signals, and the resulting substitution is applied in a single pass, so
+    /// `img[@x = @y, @y = @x]` transposes rather than chaining.
+    private func lowerRemapSubstitutions(_ remap: RemapExpr, subs: [IRExpr]?) throws -> [String: IRExpr] {
         var subMap: [String: IRExpr] = [:]
 
         for r in remap.remappings {
@@ -884,7 +898,7 @@ public class WeftLowering {
             subMap[key] = try lowerExpr(r.expr, subs: subs)
         }
 
-        return .remap(base: irBase, substitutions: subMap)
+        return subMap
     }
 
     private func lowerCall(_ name: String, args: [Expr], subs: [IRExpr]?) throws -> IRExpr {
