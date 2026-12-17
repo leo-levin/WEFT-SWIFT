@@ -216,11 +216,14 @@ public class AudioBackend: Backend {
             throw BackendError.executionFailed("Could not create audio engine")
         }
 
-        let outputFormat = engine.outputNode.outputFormat(forBus: 0)
-        sampleRate = outputFormat.sampleRate
+        // Always render at 48 kHz — CoreAudio resamples to the output device.
+        // This avoids half-rate playback when virtual audio devices (e.g. OBS)
+        // report low sample rates like 24 kHz.
+        sampleRate = 48000
+        let renderFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!
 
-        // Create source node
-        sourceNode = AVAudioSourceNode { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+        // Create source node with explicit render format
+        sourceNode = AVAudioSourceNode(format: renderFormat) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
             guard let self = self, let unit = self.currentUnit else {
                 return noErr
             }
@@ -295,7 +298,7 @@ public class AudioBackend: Backend {
 
         // Connect nodes
         engine.attach(sourceNode)
-        engine.connect(sourceNode, to: engine.mainMixerNode, format: outputFormat)
+        engine.connect(sourceNode, to: engine.mainMixerNode, format: renderFormat)
 
         // Start engine
         do {

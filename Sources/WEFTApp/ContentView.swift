@@ -15,6 +15,8 @@ struct ContentView: View {
     @State private var devModeTab: DevModeTab = .ir
     @AppStorage("preferredFPS") private var preferredFPS: Int = 60
     @AppStorage("renderScale") private var renderScale: Double = 2.0
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var displayBridge = DisplayWindowBridge.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,6 +26,7 @@ struct ContentView: View {
         }
         .onAppear {
             viewModel.loadExample(.gradient)
+            DisplayWindowBridge.shared.coordinator = viewModel.coordinator
         }
         .focusedSceneValue(\.viewModel, viewModel)
         .focusedSceneValue(\.showGraph, $showGraph)
@@ -105,6 +108,10 @@ struct ContentView: View {
                     }
                 }
                 .opacity(hasLayoutContent ? 1 : 0.4)
+
+                ToolbarIconButton("rectangle.on.rectangle", label: "Open Display in Window") {
+                    openWindow(id: "display")
+                }
 
                 Divider()
                     .frame(height: 12)
@@ -351,7 +358,9 @@ struct ContentView: View {
             ZStack {
                 Color.canvasBackground
 
-                if viewModel.hasVisual {
+                if displayBridge.isWindowOpen {
+                    EmptyStateView("macwindow.on.rectangle", message: "Display open in separate window")
+                } else if viewModel.hasVisual {
                     ZStack(alignment: .topTrailing) {
                         WeftMetalView(coordinator: viewModel.coordinator, preferredFPS: preferredFPS, renderScale: renderScale)
 
@@ -1538,6 +1547,6 @@ private struct StrandInfoPopoverView: View {
     }
 }
 
-#Preview {
-    ContentView()
-}
+// #Preview {
+//     ContentView()
+// }

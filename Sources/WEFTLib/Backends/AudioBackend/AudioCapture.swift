@@ -59,9 +59,14 @@ public class AudioCapture: NSObject, AudioInputProvider {
         }
 
         let descriptor = MTLTextureDescriptor()
-        descriptor.textureType = .type1D
+        // Metal shaders declare this binding as texture2d<float> (see
+        // MetalBackend.bindings) and sample it with a float2 UV, so the actual
+        // resource must be .type2D — a .type1D texture bound to a texture2d
+        // argument silently reads as zero instead of erroring.
+        descriptor.textureType = .type2D
         descriptor.pixelFormat = .rg32Float  // R = left, G = right
         descriptor.width = bufferSize
+        descriptor.height = 1
         descriptor.usage = [.shaderRead]
         descriptor.storageMode = .shared
 

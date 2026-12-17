@@ -365,6 +365,16 @@ public class MetalCodeGen {
                     }
                 }
             }
+            // A remap always inlines its base's expression directly (cross-domain
+            // resample), regardless of which swatch that base's bundle lives in —
+            // so builtins reached this way (e.g. microphone()) still need to be
+            // detected here, or the kernel never declares their texture/buffer param.
+            if case .remap(let base, let substitutions) = expr {
+                collectBuiltins(from: IRTransformations.getDirectExpression(base, program: program))
+                for (_, subExpr) in substitutions {
+                    collectBuiltins(from: subExpr)
+                }
+            }
             expr.forEachChild { collectBuiltins(from: $0) }
         }
 

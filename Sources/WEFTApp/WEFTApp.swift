@@ -21,6 +21,50 @@ struct WEFTApp: App {
             PanelCommands()
             HelpCommands()
         }
+
+        WindowGroup(id: "display") {
+            DisplayWindow()
+        }
+        .windowStyle(.automatic)
+        .defaultSize(width: 800, height: 500)
+    }
+}
+
+// MARK: - Display Window
+
+/// Bridges the main window's live Coordinator to the detached display window.
+/// `Coordinator` isn't an ObservableObject, and SwiftUI gives each WindowGroup
+/// instance its own view hierarchy — so this is the hand-off point: ContentView
+/// publishes its coordinator here once (it's created once and never reassigned),
+/// and DisplayWindow reads it back when the user opens the window.
+final class DisplayWindowBridge: ObservableObject {
+    static let shared = DisplayWindowBridge()
+    @Published var coordinator: Coordinator?
+    /// True while the detached display window is open. Two WeftMetalViews
+    /// driving the same Coordinator's Metal render loop at once causes
+    /// flickering, so the main window hides its own canvas while this is true.
+    @Published var isWindowOpen = false
+}
+
+struct DisplayWindow: View {
+    @ObservedObject private var bridge = DisplayWindowBridge.shared
+    @AppStorage("preferredFPS") private var preferredFPS: Int = 60
+    @AppStorage("renderScale") private var renderScale: Double = 2.0
+
+    var body: some View {
+        ZStack {
+            Color.canvasBackground
+                .ignoresSafeArea()
+
+            if let coordinator = bridge.coordinator {
+                WeftMetalView(coordinator: coordinator, preferredFPS: preferredFPS, renderScale: renderScale)
+            } else {
+                EmptyStateView("tv", message: "No display yet — run something in the main window")
+            }
+        }
+        .onAppear { bridge.isWindowOpen = true }
+        .onDisappear { bridge.isWindowOpen = false }
+        .frame(minWidth: 300, minHeight: 200)
     }
 }
 
